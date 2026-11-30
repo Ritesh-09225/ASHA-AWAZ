@@ -241,6 +241,9 @@ export function RecordView() {
           {flow.fallbackNote === 'browser' && (
             <p className="text-xs text-amber-700">ब्राउज़र स्पीच उपलब्ध नहीं — डेमो मोड चल रहा है</p>
           )}
+          {flow.fallbackNote === 'network' && (
+            <p className="text-xs text-amber-700">ब्राउज़र स्पीच के लिए इंटरनेट सेवा उपलब्ध नहीं — मॉक/डेमो या सर्वर STT चुनें</p>
+          )}
         </div>
         {/* stop / resume buttons */}
         {listening && !flow.paused && (
@@ -337,6 +340,8 @@ export function RecordView() {
               {o.id === 'accept' && <Check className="mr-1.5 h-5 w-5" />}
               {o.id === 'which' && <PencilLine className="mr-1.5 h-5 w-5" />}
               {o.id === 'again' && <RotateCcw className="mr-1.5 h-5 w-5" />}
+              {o.id === 'retry' && <RotateCcw className="mr-1.5 h-5 w-5" />}
+              {o.id === 'use_mock' && <Play className="mr-1.5 h-5 w-5" />}
               {o.id === 'edit' && <PencilLine className="mr-1.5 h-5 w-5" />}
               {o.id === 'next' && <Play className="mr-1.5 h-5 w-5" />}
               {o.id === 'close' && <X className="mr-1.5 h-5 w-5" />}

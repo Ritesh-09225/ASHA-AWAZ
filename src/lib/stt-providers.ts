@@ -5,7 +5,7 @@
 // Adding a new provider = implementing SttProvider + registering it here.
 
 import type { DemoStep, DetectedLang, SttProvider, SttResult } from '@/lib/types';
-import { DEMO_SCENARIOS, MOCK_DEFAULT_CONFIRM } from '@/lib/demo-scenarios';
+import { MOCK_DEFAULT_CONFIRM } from '@/lib/demo-scenarios';
 import { detectLang } from '@/lib/languages';
 
 // ── browser: Web Speech API ──────────────────────────────────────────────────
@@ -42,6 +42,8 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
   let active = false;
   let wantActive = false;
   let endNotified = false;
+  let networkFailures = 0;
+  let gotAnyResult = false;
   let langUsed = langHint;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let stopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -61,23 +63,46 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
     r.maxAlternatives = 1;
     r.onresult = (ev) => {
       if (!active && !wantActive) return;
+      gotAnyResult = true;
+      networkFailures = 0;
       let interim = '';
       let finalText = '';
       let conf = 0;
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const res = ev.results[i];
-        if (res.isFinal) { finalText += res[0].transcript + ' '; conf = Math.max(conf, res[0].confidence || 0.7); }
+        if (res.isFinal) { finalText += res[0].transcript + ' '; conf = Math.max(conf, res[0].confidence || 0.75); }
         else interim += res[0].transcript;
       }
       if (interim) opts.onResult({ transcript: interim, confidence: 0, lang: detectLang(interim), final: false });
       if (finalText.trim()) opts.onResult({ transcript: finalText.trim(), confidence: conf || 0.75, lang: detectLang(finalText), final: true });
     };
     r.onerror = (ev) => {
+      if (ev.error === 'aborted' && !wantActive) return;
+      if (ev.error === 'language-not-supported' && langUsed !== 'en-IN') {
+        langUsed = 'en-IN';
+        r.lang = 'en-IN';
+        return;
+      }
       const code = ev.error === 'not-allowed' || ev.error === 'service-not-allowed' ? 'mic_denied'
         : ev.error === 'no-speech' ? 'no_speech'
         : ev.error === 'audio-capture' ? 'mic_unavailable'
         : ev.error === 'network' ? 'network' : 'error';
       if (code === 'no_speech') return; // restart handled on end
+      if (code === 'mic_denied' || code === 'mic_unavailable') {
+        wantActive = false;
+        opts.onError({ code, message: ev.error });
+        notifyEnd();
+        return;
+      }
+      if (code === 'network') {
+        networkFailures++;
+        if (networkFailures >= 2 || !gotAnyResult) {
+          wantActive = false;
+          opts.onError({ code: 'network', message: ev.error });
+          notifyEnd();
+          return;
+        }
+      }
       opts.onError({ code, message: ev.error });
     };
     r.onend = () => {
@@ -86,7 +111,14 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
       if (wantActive) {
         restartTimer = setTimeout(() => {
           if (!wantActive) return;
-          try { r.start(); active = true; } catch { /* already started */ }
+          try {
+            rec = build(Ctor!, langUsed);
+            rec.start();
+            active = true;
+          } catch {
+            wantActive = false;
+            notifyEnd();
+          }
         }, 250);
       } else notifyEnd();
     };
@@ -107,6 +139,8 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
       opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
       wantActive = true;
       endNotified = false;
+      networkFailures = 0;
+      gotAnyResult = false;
       if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
       // try hi-IN first; fall back to en-IN if the engine rejects the locale
       langUsed = langHint;
@@ -115,7 +149,7 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
         rec.start();
         active = true;
       } catch {
-        try { rec.lang = 'en-IN'; rec.start(); active = true; } catch (e) {
+        try { langUsed = 'en-IN'; rec = build(Ctor, langUsed); rec.start(); active = true; } catch (e) {
           opts.onError({ code: 'error', message: e instanceof Error ? e.message : 'start failed' });
           wantActive = false;
           notifyEnd();
@@ -130,8 +164,8 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
         return;
       }
       try { rec.stop(); } catch { notifyEnd(); return; }
-      // safety fallback if browser does not fire onend promptly
-      stopTimer = setTimeout(notifyEnd, 350);
+      // safety fallback if browser does not fire onend promptly after flushing finals
+      stopTimer = setTimeout(notifyEnd, 700);
     },
     abort() {
       wantActive = false;

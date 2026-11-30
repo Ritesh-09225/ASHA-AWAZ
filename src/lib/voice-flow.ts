@@ -10,9 +10,9 @@ import { ruleExtract } from '@/lib/extract/rules';
 import { getPromptPack, readBackBody } from '@/lib/languages';
 import { parseConfirmation, type CorrectionResult } from '@/lib/corrections';
 import { normalizeText } from '@/lib/normalize';
-import { playChime, speak, stopSpeaking, type ChimeKind } from '@/lib/tts';
+import { playChime, speak, stopSpeaking } from '@/lib/tts';
 import { createAudioEngine, type AudioEngine } from '@/lib/audio-engine';
-import { createSttProvider, type MockFeed, type ProviderBundle } from '@/lib/stt-providers';
+import { createSttProvider, type ProviderBundle } from '@/lib/stt-providers';
 import type { AppSettings, DangerFlags, DemoStep, DetectedLang, ExtractResult, FlowPhase, SttResult, VisitRecord } from '@/lib/types';
 
 export type ListenFor = 'visit' | 'confirm' | 'which' | 'clarify' | 'next';
@@ -93,6 +93,7 @@ export interface FlowDeps {
   isOnline(): boolean;
   mockFeed(): { steps: DemoStep[]; lastFieldConfidence?: Record<string, number> };
   setMockScenario(id: string | null): void;
+  onSwitchToMock?: () => void;
   onSaved(): void; // refresh visit list
   saveVisitWithAudio(rec: VisitRecord, audioBlob: Blob | null): Promise<void>;
   extractApi(transcript: string, langHint: string, useLLM: boolean): Promise<(ExtractResult & { engine: 'rules' | 'llm'; language_detected?: DetectedLang }) | null>;
@@ -104,6 +105,7 @@ export class VoiceFlow {
   private bundle: ProviderBundle | null = null;
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private maxListenTimer: ReturnType<typeof setTimeout> | null = null;
+  private flowSeq = 0;
   private lastResultAt = 0;
   private hasSpoken = false;
   private suppressResults = false;
@@ -148,6 +150,8 @@ export class VoiceFlow {
   async startVisit(scenarioId?: string | null, force = false): Promise<void> {
     const active = this.state.phase !== 'idle' && this.state.phase !== 'saved' && this.state.phase !== 'error';
     if (active && !force) return;
+    const seq = ++this.flowSeq;
+    this.stopWakeWord();
     this.teardown();
     const s = this.settings;
     this.set({
@@ -165,18 +169,19 @@ export class VoiceFlow {
     if (this.bundle.fallbackNote) {
       this.set({ fallbackNote: this.bundle.fallbackNote });
     }
-    this.set({ phase: 'opening', active: 'speaking' });
+    const pack = getPromptPack(s.uiLang);
+    this.set({ phase: 'opening', active: 'speaking', utterance: pack.askVisit });
     playChime('start');
-    const pack = getPromptPack('hi');
     await speak(pack.askVisit, { lang: pack.ttsLang });
-    this.set({ utterance: pack.askVisit });
-    this.listen('visit');
+    if (seq !== this.flowSeq) return;
+    await this.listen('visit');
   }
 
   abort(): void {
+    this.flowSeq++;
     this.teardown();
     stopSpeaking();
-    this.set({ phase: 'idle', active: null, tapOptions: null, utterance: null, paused: false });
+    this.set({ phase: 'idle', active: null, tapOptions: null, utterance: null, paused: false, error: null });
   }
 
   private teardown(): void {
@@ -202,7 +207,7 @@ export class VoiceFlow {
     const useMic = this.bundle?.actual === 'browser' || this.bundle?.actual === 'server';
     if (useMic && !this.audio.active) {
       const mic = await this.audio.start();
-      if (!mic.ok) {
+      if (!mic.ok && (mic.error === 'denied' || this.bundle?.actual === 'server')) {
         this.onSttError({ code: mic.error === 'denied' ? 'mic_denied' : 'mic_unavailable' });
         return;
       }
@@ -277,23 +282,38 @@ export class VoiceFlow {
   }
 
   private onSttError(e: { code: string; message?: string }): void {
-    const pack = getPromptPack('hi');
-    if (e.code === 'mic_denied' || e.code === 'mic_unavailable' || e.code === 'unsupported') {
-      this.set({ error: e.code === 'mic_denied' ? pack.tooQuiet : pack.notUnderstood, phase: 'error', active: null });
-      return;
-    }
-    // transient (no_speech / network) — keep listening if still active
-    if (this.state.active === 'listening' && e.code === 'network') {
-      this.set({ fallbackNote: 'network' });
+    const en = this.settings.uiLang === 'en';
+    if (e.code === 'mic_denied' || e.code === 'mic_unavailable' || e.code === 'unsupported' || e.code === 'network') {
+      if (this.monitorTimer) clearInterval(this.monitorTimer);
+      if (this.maxListenTimer) clearTimeout(this.maxListenTimer);
+      this.monitorTimer = null; this.maxListenTimer = null;
+      void this.audio.stop();
+      const msg = e.code === 'mic_denied'
+        ? (en ? 'Microphone permission denied. Allow mic access in your browser, or run in Demo (Mock) mode.' : 'माइक्रोफ़ोन की अनुमति नहीं मिली। ब्राउज़र में माइक अनुमति दें, या डेमो (मॉक) मोड चलाएं।')
+        : e.code === 'network'
+        ? (en ? 'Browser speech recognition could not reach the speech service. Try again or run in Demo (Mock) mode.' : 'ब्राउज़र स्पीच सेवा से संपर्क नहीं हो पाया। फिर कोशिश करें या डेमो (मॉक) मोड चलाएं।')
+        : (en ? 'Microphone or browser speech recognition is unavailable. Run in Demo (Mock) mode instead.' : 'माइक्रोफ़ोन या ब्राउज़र स्पीच उपलब्ध नहीं है। डेमो (मॉक) मोड चलाएं।');
+      this.set({
+        error: msg,
+        phase: 'error',
+        active: null,
+        fallbackNote: e.code === 'network' ? 'network' : this.state.fallbackNote,
+        tapOptions: [
+          { id: 'use_mock', label: en ? 'Run Demo (Mock) mode' : 'डेमो (मॉक) मोड चलाएं', kind: 'primary' },
+          { id: 'retry', label: en ? 'Try again' : 'फिर कोशिश करें', kind: 'secondary' },
+        ],
+      });
     }
   }
 
   private async onSttEnd(): Promise<void> {
     if (this.state.paused) return;                       // paused by रुकिए — wait for resume
-    if (this.state.active !== 'listening') return;       // already processing
+    if (this.state.active !== 'listening') return;       // already processing (or error handled)
+    const seq = this.flowSeq;
     const forWhat = this.state.listenFor;
     if (!forWhat) return;
     await this.stopMonitor();
+    if (seq !== this.flowSeq) return;
     switch (forWhat) {
       case 'visit': await this.processCapture(); return;
       case 'confirm': await this.processConfirm(); return;
@@ -333,20 +353,31 @@ export class VoiceFlow {
     try { this.bundle?.provider.stop(); } catch { /* ignore */ }
   }
 
+  private capturedText(): { text: string; conf: number } {
+    const text = (this.state.transcript || this.state.interim).trim();
+    const conf = this.state.transcript.trim()
+      ? (this.state.overallConfidence || 0.75)
+      : (text ? 0.75 : 0);
+    return { text, conf };
+  }
+
   // ── extraction + read-back ─────────────────────────────────────────────────
   private async processCapture(): Promise<void> {
+    const seq = this.flowSeq;
     this.set({ active: 'thinking', phase: 'thinking' });
-    const text = this.state.transcript.trim();
+    const { text, conf: effectiveConf } = this.capturedText();
     const s = this.settings;
-    const pack = getPromptPack('hi');
+    const pack = getPromptPack(s.uiLang);
 
-    if (!text || this.state.overallConfidence < 0.45) {
+    if (!text || effectiveConf < 0.45) {
       this.set({ confirmAttempts: this.state.confirmAttempts + 1 });
       if (this.state.confirmAttempts >= 2) {
         this.set({ tapOptions: this.captureTapOptions(), active: null });
         void speak(pack.notUnderstood, { lang: pack.ttsLang });
       } else {
-        void speak(pack.notUnderstood, { lang: pack.ttsLang }).then(() => this.listen('visit'));
+        await speak(pack.notUnderstood, { lang: pack.ttsLang });
+        if (seq !== this.flowSeq) return;
+        await this.listen('visit');
       }
       return;
     }
@@ -358,6 +389,7 @@ export class VoiceFlow {
     let ex: ApiExtract = { ...ruleExtract(text, s.villages), engine: 'rules' };
     if (s.llmExtract && this.deps.isOnline()) {
       const api = await this.deps.extractApi(text, this.langHint(), true);
+      if (seq !== this.flowSeq) return;
       if (api) ex = api;
     }
 
@@ -388,6 +420,7 @@ export class VoiceFlow {
   }
 
   private async speakConfirmation(): Promise<void> {
+    const seq = this.flowSeq;
     const pack = getPromptPack(this.state.lang);
     const rec = { ...this.state.draft };
     rec.immunization_given = rec.immunization_given ?? [];
@@ -412,16 +445,16 @@ export class VoiceFlow {
     const text = joinSentence([head, ...(this.state.flags.flagged && body ? [pack.dangerBanner] : []), pack.confirmAsk]);
     this.set({ phase: 'confirming', active: 'speaking', utterance: text });
     await speak(text, { lang: pack.ttsLang });
-    this.listen('confirm');
+    if (seq !== this.flowSeq) return;
+    await this.listen('confirm');
   }
 
   // ── confirmation loop ──────────────────────────────────────────────────────
   private async processConfirm(): Promise<void> {
     this.set({ active: 'thinking' });
-    const pack = getPromptPack(this.state.lang);
-    const text = this.state.transcript.trim();
+    const { text, conf } = this.capturedText();
 
-    if (!text || this.state.overallConfidence < 0.45) {
+    if (!text || conf < 0.45) {
       await this.notUnderstoodConfirm();
       return;
     }
@@ -430,6 +463,7 @@ export class VoiceFlow {
   }
 
   private async notUnderstoodConfirm(): Promise<void> {
+    const seq = this.flowSeq;
     const pack = getPromptPack(this.state.lang);
     this.set({ confirmAttempts: this.state.confirmAttempts + 1 });
     if (this.state.confirmAttempts >= 2) {
@@ -443,23 +477,29 @@ export class VoiceFlow {
       });
       void speak(pack.notUnderstood, { lang: pack.ttsLang });
     } else {
-      void speak(pack.notUnderstood, { lang: pack.ttsLang }).then(() => this.listen('confirm'));
+      await speak(pack.notUnderstood, { lang: pack.ttsLang });
+      if (seq !== this.flowSeq) return;
+      await this.listen('confirm');
     }
   }
 
   private async handleConfirmResult(r: CorrectionResult): Promise<void> {
+    const seq = this.flowSeq;
     const pack = getPromptPack(this.state.lang);
     switch (r.intent) {
       case 'accept':
         await this.preSaveCheck();
         return;
       case 'again':
-        void speak(pack.restartAck, { lang: pack.ttsLang }).then(() => this.startVisit(undefined, true));
+        await speak(pack.restartAck, { lang: pack.ttsLang });
+        if (seq !== this.flowSeq) return;
+        await this.startVisit(undefined, true);
         return;
       case 'reject':
         this.set({ phase: 'correcting', active: 'speaking' });
         await speak(pack.whichPart, { lang: pack.ttsLang });
-        this.listen('which');
+        if (seq !== this.flowSeq) return;
+        await this.listen('which');
         return;
       case 'correction':
         await this.applyCorrection(r);
@@ -470,6 +510,7 @@ export class VoiceFlow {
   }
 
   private async applyCorrection(r: CorrectionResult): Promise<void> {
+    const seq = this.flowSeq;
     const pack = getPromptPack(this.state.lang);
     const draft = { ...this.state.draft };
     const conf = { ...draft.field_confidence, ...r.patchConfidence };
@@ -492,15 +533,17 @@ export class VoiceFlow {
       : joinSentence([pack.correctionAck, pack.confirmAsk]);
     this.set({ phase: 'confirming', active: 'speaking', utterance: text });
     await speak(text, { lang: pack.ttsLang });
-    this.listen('confirm');
+    if (seq !== this.flowSeq) return;
+    await this.listen('confirm');
   }
 
   // ── which-part correction ──────────────────────────────────────────────────
   private async processWhich(): Promise<void> {
+    const seq = this.flowSeq;
     this.set({ active: 'thinking' });
     const pack = getPromptPack(this.state.lang);
-    const text = this.state.transcript.trim();
-    if (!text || this.state.overallConfidence < 0.45) {
+    const { text, conf } = this.capturedText();
+    if (!text || conf < 0.45) {
       this.set({ confirmAttempts: this.state.confirmAttempts + 1 });
       if (this.state.confirmAttempts >= 2) {
         this.set({
@@ -513,7 +556,9 @@ export class VoiceFlow {
         });
         void speak(pack.notUnderstood, { lang: pack.ttsLang });
       } else {
-        void speak(pack.notUnderstood, { lang: pack.ttsLang }).then(() => this.listen('which'));
+        await speak(pack.notUnderstood, { lang: pack.ttsLang });
+        if (seq !== this.flowSeq) return;
+        await this.listen('which');
       }
       return;
     }
@@ -524,7 +569,9 @@ export class VoiceFlow {
       await this.preSaveCheck();
     } else {
       // nothing recognized → ask once more
-      void speak(pack.whichPart, { lang: pack.ttsLang }).then(() => this.listen('which'));
+      await speak(pack.whichPart, { lang: pack.ttsLang });
+      if (seq !== this.flowSeq) return;
+      await this.listen('which');
     }
   }
 
@@ -548,6 +595,7 @@ export class VoiceFlow {
   }
 
   private async askNextQuestion(): Promise<void> {
+    const seq = this.flowSeq;
     const pack = getPromptPack(this.state.lang);
     const m = this.missingInfo();
     let q: string;
@@ -557,21 +605,25 @@ export class VoiceFlow {
 
     this.set({ phase: 'clarifying', question: q, questionsAsked: this.state.questionsAsked + 1, active: 'speaking' });
     await speak(q, { lang: pack.ttsLang });
-    this.listen('clarify');
+    if (seq !== this.flowSeq) return;
+    await this.listen('clarify');
   }
 
   private async processClarify(): Promise<void> {
+    const seq = this.flowSeq;
     this.set({ active: 'thinking' });
     const pack = getPromptPack(this.state.lang);
-    const text = this.state.transcript.trim();
+    const { text, conf } = this.capturedText();
 
-    if (!text || this.state.overallConfidence < 0.45) {
+    if (!text || conf < 0.45) {
       this.set({ confirmAttempts: this.state.confirmAttempts + 1 });
       if (this.state.confirmAttempts >= 2) {
         await this.doSave(true);
         return;
       }
-      void speak(pack.notUnderstood, { lang: pack.ttsLang }).then(() => this.listen('clarify'));
+      await speak(pack.notUnderstood, { lang: pack.ttsLang });
+      if (seq !== this.flowSeq) return;
+      await this.listen('clarify');
       return;
     }
 
@@ -641,7 +693,7 @@ export class VoiceFlow {
   }
 
   private async processNext(): Promise<void> {
-    const text = this.state.transcript.trim();
+    const { text } = this.capturedText();
     const r = parseConfirmation(text, { villages: this.settings.villages });
     if (r.intent === 'accept' || r.intent === 'again') {
       await this.startVisit(undefined, true);
@@ -674,9 +726,15 @@ export class VoiceFlow {
       this.listen('which');
       return;
     }
-    if (id === 'again') {
-      this.set({ tapOptions: null, confirmAttempts: 0 });
+    if (id === 'again' || id === 'retry') {
+      this.set({ tapOptions: null, confirmAttempts: 0, error: null });
       await this.startVisit(undefined, true);
+      return;
+    }
+    if (id === 'use_mock') {
+      this.deps.onSwitchToMock?.();
+      this.set({ tapOptions: null, confirmAttempts: 0, error: null });
+      await this.startVisit(this.state.scenarioId ?? 'sunita', true);
       return;
     }
     if (id === 'edit') { this.set({ tapOptions: null, editRequest: this.state.editRequest + 1 }); return; }
@@ -711,6 +769,7 @@ export class VoiceFlow {
 
   /** tap-to-edit backup: apply a manual patch and re-read just that field */
   async applyManualPatch(patch: Partial<VisitRecord>): Promise<void> {
+    const seq = this.flowSeq;
     const draft = { ...this.state.draft, ...patch };
     const conf = { ...draft.field_confidence };
     for (const k of Object.keys(patch)) conf[k] = 1;
@@ -725,7 +784,8 @@ export class VoiceFlow {
     const text = `${reReads.length ? reReads.join(', ') + '. ' : ''}${pack.confirmAsk}`;
     this.set({ phase: 'confirming', active: 'speaking', utterance: text });
     await speak(text, { lang: pack.ttsLang });
-    this.listen('confirm');
+    if (seq !== this.flowSeq) return;
+    await this.listen('confirm');
   }
 
   // ── wake word ("naya record") on the home screen ───────────────────────────
@@ -745,7 +805,11 @@ export class VoiceFlow {
           void this.startVisit();
         }
       },
-      onError: () => { /* transient */ },
+      onError: (e) => {
+        if (e.code === 'mic_denied' || e.code === 'mic_unavailable' || e.code === 'network' || e.code === 'unsupported') {
+          this.stopWakeWord();
+        }
+      },
       onEnd: () => undefined,
     };
     p.provider.start(wakeHandlers);

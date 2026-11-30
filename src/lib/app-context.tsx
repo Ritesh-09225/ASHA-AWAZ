@@ -133,6 +133,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         feedRef.current.steps = sc ? sc.steps.map((s) => ({ ...s })) : [];
         feedRef.current.lastFieldConfidence = undefined;
       },
+      onSwitchToMock: () => {
+        const next = { ...settingsRef.current, sttProvider: 'mock' as const };
+        settingsRef.current = next;
+        setSettings(next);
+        void setSetting('app', next);
+        setScenarioIdState((prev) => prev ?? 'sunita');
+      },
       onSaved: () => {
         void refreshRecords();
         void runSync(); // push as soon as possible when online

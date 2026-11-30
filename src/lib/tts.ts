@@ -5,7 +5,6 @@
 export type ChimeKind = 'start' | 'save' | 'error';
 
 let audioCtx: AudioContext | null = null;
-let currentUtterance: SpeechSynthesisUtterance | null = null;
 
 function ctx(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -63,32 +62,55 @@ export interface SpeakOpts {
   onEnd?: () => void;
 }
 
-/** Speak text; resolves when finished (or immediately if TTS unavailable). */
+/** Speak text; always resolves (even if Chromium speechSynthesis stalls). */
 export function speak(text: string, opts: SpeakOpts): Promise<boolean> {
   return new Promise((resolve) => {
     if (!ttsSupported() || !text.trim()) { resolve(false); opts.onEnd?.(); return; }
-    try {
-      speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = opts.lang;
-      u.rate = opts.rate ?? 0.95;
-      u.pitch = 1;
-      const voice = pickVoice(opts.lang);
-      if (voice) u.voice = voice;
-      u.onend = () => { currentUtterance = null; resolve(true); opts.onEnd?.(); };
-      u.onerror = () => { currentUtterance = null; resolve(false); opts.onEnd?.(); };
-      currentUtterance = u;
-      speechSynthesis.speak(u);
-    } catch {
-      resolve(false);
+    let settled = false;
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (safetyTimer) clearTimeout(safetyTimer);
+      resolve(ok);
       opts.onEnd?.();
+    };
+
+    try {
+      const wasBusy = speechSynthesis.speaking || speechSynthesis.pending;
+      if (wasBusy) speechSynthesis.cancel();
+      if (speechSynthesis.paused) speechSynthesis.resume();
+
+      const startSpeak = () => {
+        if (settled) return;
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = opts.lang;
+        u.rate = opts.rate ?? 0.95;
+        u.pitch = 1;
+        const voice = pickVoice(opts.lang);
+        if (voice) u.voice = voice;
+        u.onend = () => finish(true);
+        u.onerror = () => finish(false);
+        // Guard against Chromium bug where onend/onerror never fires
+        const maxWait = Math.min(18_000, Math.max(3_500, text.length * 160));
+        safetyTimer = setTimeout(() => {
+          try { speechSynthesis.cancel(); } catch { /* ignore */ }
+          finish(false);
+        }, maxWait);
+        speechSynthesis.speak(u);
+      };
+
+      // Small delay after cancel() avoids Chrome dropping the next utterance's onend
+      if (wasBusy) setTimeout(startSpeak, 40);
+      else startSpeak();
+    } catch {
+      finish(false);
     }
   });
 }
 
 export function stopSpeaking(): void {
   if (ttsSupported()) { try { speechSynthesis.cancel(); } catch { /* ignore */ } }
-  currentUtterance = null;
 }
 
 /** warm up voice list (Chrome loads voices async) */

@@ -54,7 +54,7 @@ async function main() {
 
   console.log('— VoiceFlow: clarification recomputes danger flags before save —');
   const saved: VisitRecord[] = [];
-  let steps: DemoStep[] = [
+  const steps: DemoStep[] = [
     // Initial capture: name + category only (no clinical data yet -> triggers clarify)
     { transcript: 'सुनीता गर्भवती', confidence: 0.9, lang: 'hi' },
     // Confirm readback -> yes
@@ -82,6 +82,27 @@ async function main() {
   eq('clarified BP flag_reasons', saved[0]?.flag_reasons, ['high_bp']);
   eq('clarified referral recorded', saved[0]?.referral_to, 'PHC');
   flow.abort();
+
+  console.log('— VoiceFlow: low-confidence twice shows tap fallback buttons —');
+  const lowFeed: { steps: DemoStep[]; lastFieldConfidence?: Record<string, number> } = {
+    steps: [
+      { transcript: 'umm ...', confidence: 0.3, lang: 'hi' },
+      { transcript: 'kya ...', confidence: 0.35, lang: 'hi' },
+    ],
+  };
+  const lowFlow = new VoiceFlow({
+    getSettings: () => ({ ...DEFAULT_SETTINGS, sttProvider: 'mock' }),
+    isOnline: () => false,
+    mockFeed: () => lowFeed,
+    setMockScenario: () => undefined,
+    onSaved: () => undefined,
+    saveVisitWithAudio: async () => undefined,
+    extractApi: async () => null,
+  });
+  await lowFlow.startVisit();
+  await waitFor(() => (lowFlow.getState().tapOptions?.length ?? 0) > 0, 8000);
+  eq('tapOptions shown after 2 failures', (lowFlow.getState().tapOptions?.length ?? 0) >= 4, true);
+  lowFlow.abort();
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
