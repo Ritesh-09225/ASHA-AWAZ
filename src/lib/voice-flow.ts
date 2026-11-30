@@ -105,14 +105,18 @@ export class VoiceFlow {
   private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private maxListenTimer: ReturnType<typeof setTimeout> | null = null;
   private lastResultAt = 0;
+  private hasSpoken = false;
+  private suppressResults = false;
   private lowSince = 0;
   private loudSince = 0;
   private noiseWarned = false;
   private stoppedForSilence = false;
   private mainBlob: Blob | null = null;
+  private audioStopPromise: Promise<Blob | null> | null = null;
   private state: FlowState;
   private listeners = new Set<(s: FlowState) => void>();
   private wakeProvider: ProviderBundle | null = null;
+  private wakeRearmTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: FlowDeps) {
     this.deps = deps;
@@ -156,7 +160,7 @@ export class VoiceFlow {
     this.deps.setMockScenario(this.state.scenarioId);
     this.bundle = createSttProvider(s.sttProvider, this.langHint(), {
       mockFeed: () => this.deps.mockFeed(),
-      serverBlob: () => this.audio.recording(),
+      serverBlob: () => this.audio.stop(),
     });
     if (this.bundle.fallbackNote) {
       this.set({ fallbackNote: this.bundle.fallbackNote });
@@ -180,9 +184,10 @@ export class VoiceFlow {
     if (this.maxListenTimer) clearTimeout(this.maxListenTimer);
     this.monitorTimer = null; this.maxListenTimer = null;
     try { this.bundle?.provider.abort(); } catch { /* ignore */ }
-    this.audio.stop();
+    void this.audio.stop();
     this.audio.release();
     this.mainBlob = null;
+    this.audioStopPromise = null;
   }
 
   // ── listening ──────────────────────────────────────────────────────────────
@@ -191,6 +196,7 @@ export class VoiceFlow {
     stopSpeaking();
     this.set({ active: 'listening', listenFor: forWhat, phase: forWhat === 'visit' ? 'listening' : this.state.phase, paused: false, interim: '', transcript: '', noise: 'ok' });
     this.lastResultAt = Date.now();
+    this.hasSpoken = false; this.suppressResults = false;
     this.lowSince = 0; this.loudSince = 0; this.noiseWarned = false; this.stoppedForSilence = false;
 
     const useMic = this.bundle?.actual === 'browser' || this.bundle?.actual === 'server';
@@ -214,19 +220,33 @@ export class VoiceFlow {
     if (this.monitorTimer) clearInterval(this.monitorTimer);
     this.monitorTimer = setInterval(() => {
       const level = useMic ? this.audio.level() : 0.3;
-      if (level < s.minSpeakLevel) this.lowSince += 0.5; else this.lowSince = 0;
+      if (level < s.minSpeakLevel) this.lowSince += 0.5;
+      else {
+        this.lowSince = 0;
+        if (useMic && this.bundle?.actual === 'server' && level >= s.minSpeakLevel * 1.5) {
+          this.hasSpoken = true;
+          this.lastResultAt = Date.now();
+        }
+      }
       if (level > s.loudLevel) this.loudSince += 0.5; else this.loudSince = 0;
       if (this.lowSince >= 3 && !this.noiseWarned) {
         this.noiseWarned = true;
         this.set({ noise: 'quiet' });
-        void speak(getPromptPack('hi').tooQuiet, { lang: getPromptPack('hi').ttsLang });
+        this.suppressResults = true;
+        void speak(getPromptPack('hi').tooQuiet, { lang: getPromptPack('hi').ttsLang }).finally(() => {
+          setTimeout(() => { this.suppressResults = false; }, 350);
+        });
       } else if (this.loudSince >= 1.5 && !this.noiseWarned) {
         this.noiseWarned = true;
         this.set({ noise: 'loud' });
-        void speak(getPromptPack('hi').tooNoisy, { lang: getPromptPack('hi').ttsLang });
+        this.suppressResults = true;
+        void speak(getPromptPack('hi').tooNoisy, { lang: getPromptPack('hi').ttsLang }).finally(() => {
+          setTimeout(() => { this.suppressResults = false; }, 350);
+        });
       }
-      // 2-second pause ends the turn (browser/mock providers signal their own end)
-      if (useMic && !this.stoppedForSilence && Date.now() - this.lastResultAt >= SILENCE_MS) {
+      // 2-second pause ends the turn once speech started; allow up to 10s initial silence
+      const silenceLimit = this.hasSpoken ? SILENCE_MS : 10_000;
+      if (useMic && !this.stoppedForSilence && Date.now() - this.lastResultAt >= silenceLimit) {
         this.stoppedForSilence = true;
         try { this.bundle?.provider.stop(); } catch { /* ignore */ }
       }
@@ -239,7 +259,8 @@ export class VoiceFlow {
   }
 
   private onSttResult(r: SttResult): void {
-    if (this.state.active !== 'listening' || this.state.paused) return;
+    if (this.state.active !== 'listening' || this.state.paused || this.suppressResults) return;
+    this.hasSpoken = true;
     this.lastResultAt = Date.now();
     // "रुकिए" pauses listening mid-sentence
     const nt = normalizeText(r.transcript);
@@ -272,7 +293,7 @@ export class VoiceFlow {
     if (this.state.active !== 'listening') return;       // already processing
     const forWhat = this.state.listenFor;
     if (!forWhat) return;
-    this.stopMonitor();
+    await this.stopMonitor();
     switch (forWhat) {
       case 'visit': await this.processCapture(); return;
       case 'confirm': await this.processConfirm(); return;
@@ -282,20 +303,20 @@ export class VoiceFlow {
     }
   }
 
-  private stopMonitor(): void {
+  private async stopMonitor(): Promise<void> {
     if (this.monitorTimer) clearInterval(this.monitorTimer);
     if (this.maxListenTimer) clearTimeout(this.maxListenTimer);
     this.monitorTimer = null; this.maxListenTimer = null;
-    this.audio.stop();
+    this.audioStopPromise = this.audio.stop();
+    const blob = await this.audioStopPromise;
     // keep the main (longest) recording of this visit for offline replay
-    const blob = this.audio.recording();
     if (blob && (!this.mainBlob || blob.size > this.mainBlob.size)) this.mainBlob = blob;
   }
 
   pauseListening(): void {
     if (this.state.active !== 'listening' || this.state.paused) return;
     try { this.bundle?.provider.abort(); } catch { /* ignore */ }
-    this.stopMonitor();
+    void this.stopMonitor();
     this.set({ paused: true });
     const pack = getPromptPack('hi');
     void speak(pack.pauseAck, { lang: pack.ttsLang });
@@ -561,7 +582,9 @@ export class VoiceFlow {
       for (const [k, v] of Object.entries(r.patch)) (draft as unknown as Record<string, unknown>)[k] = v;
       draft.field_confidence = conf;
       if (r.patch.referral_to === 'none') draft.action_taken = null;
-      this.set({ draft });
+      const flags = computeFlags(draft, this.settings.thresholds);
+      const unsure = Object.entries(conf).filter(([, c]) => c < 0.7).map(([k]) => k);
+      this.set({ draft, flags, unsure, confirmAttempts: 0 });
     }
     const m = this.missingInfo();
     const anyMissing = m.name || m.category || m.clinical;
@@ -572,6 +595,7 @@ export class VoiceFlow {
   // ── save ───────────────────────────────────────────────────────────────────
   private async doSave(needsReview: boolean): Promise<void> {
     this.set({ phase: 'saving', active: 'thinking' });
+    if (this.audioStopPromise) await this.audioStopPromise;
     const s = this.settings;
     const d = this.state.draft;
     const visitId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `v-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
@@ -668,13 +692,12 @@ export class VoiceFlow {
       const draft = { ...this.state.draft, category: cat as VisitRecord['category'] };
       const conf = { ...draft.field_confidence, category: 0.95 };
       draft.field_confidence = conf;
-      this.set({ draft, tapOptions: null, unsure: this.state.unsure.filter((u) => u !== 'category') });
-      const m = (() => {
-        const clinical = !!(draft.bp_systolic || draft.weight_kg || draft.immunization_given.length || draft.symptoms.length || (draft.referral_to && draft.referral_to !== 'none'));
-        return { name: !draft.patient_name, category: false, clinical: !clinical };
-      })();
-      if (m.name && this.state.questionsAsked < 3) await this.askNextQuestion();
-      else await this.doSave(m.name || m.clinical);
+      const flags = computeFlags(draft, this.settings.thresholds);
+      this.set({ draft, flags, tapOptions: null, unsure: this.state.unsure.filter((u) => u !== 'category') });
+      const m = this.missingInfo();
+      const anyMissing = m.name || m.category || m.clinical;
+      if (anyMissing && this.state.questionsAsked < 3) await this.askNextQuestion();
+      else await this.doSave(anyMissing);
       return;
     }
     if (id.startsWith('scenario:')) {
@@ -727,9 +750,10 @@ export class VoiceFlow {
     };
     p.provider.start(wakeHandlers);
     // re-arm periodically (Web Speech sessions end after pauses)
-    const rearm = setInterval(() => {
-      if (!this.wakeProvider) { clearInterval(rearm); return; }
-      if (this.state.phase !== 'idle') { this.stopWakeWord(); clearInterval(rearm); return; }
+    if (this.wakeRearmTimer) clearInterval(this.wakeRearmTimer);
+    this.wakeRearmTimer = setInterval(() => {
+      if (!this.wakeProvider) { this.stopWakeWord(); return; }
+      if (this.state.phase !== 'idle') { this.stopWakeWord(); return; }
       try {
         this.wakeProvider.provider.abort();
         this.wakeProvider.provider.start(wakeHandlers);
@@ -738,6 +762,7 @@ export class VoiceFlow {
   }
 
   stopWakeWord(): void {
+    if (this.wakeRearmTimer) { clearInterval(this.wakeRearmTimer); this.wakeRearmTimer = null; }
     try { this.wakeProvider?.provider.abort(); } catch { /* ignore */ }
     this.wakeProvider = null;
   }

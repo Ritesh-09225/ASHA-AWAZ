@@ -8,7 +8,7 @@
 export interface AudioEngine {
   readonly active: boolean;
   start(): Promise<{ ok: boolean; error?: string }>;
-  stop(): void;
+  stop(): Promise<Blob | null>;
   level(): number; // RMS 0..1
   waveform(out: Uint8Array<ArrayBuffer>): void; // fill 0..255 samples
   recording(): Blob | null;
@@ -26,6 +26,8 @@ export function createAudioEngine(): AudioEngine {
   let recBlob: Blob | null = null;
   let recMime = 'audio/webm';
   let running = false;
+
+  let stopPromise: Promise<Blob | null> | null = null;
 
   return {
     get active() { return running; },
@@ -51,6 +53,7 @@ export function createAudioEngine(): AudioEngine {
         timeBuf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
         chunks = [];
         recBlob = null;
+        stopPromise = null;
         try {
           recorder = new MediaRecorder(stream);
           recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
@@ -73,10 +76,38 @@ export function createAudioEngine(): AudioEngine {
     },
 
     stop() {
-      try { if (recorder && recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
-      try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
-      void audioCtx?.close().catch(() => undefined);
-      stream = null; audioCtx = null; analyser = null; running = false;
+      if (stopPromise) return stopPromise;
+      const cleanup = () => {
+        try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+        void audioCtx?.close().catch(() => undefined);
+        stream = null; audioCtx = null; analyser = null; running = false;
+      };
+      if (!recorder || recorder.state === 'inactive') {
+        cleanup();
+        return Promise.resolve(recBlob);
+      }
+      const r = recorder;
+      stopPromise = new Promise<Blob | null>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (chunks.length && !recBlob) {
+            recMime = r.mimeType || 'audio/webm';
+            recBlob = new Blob(chunks, { type: recMime });
+          }
+          cleanup();
+          resolve(recBlob);
+        };
+        const prevOnStop = r.onstop;
+        r.onstop = (ev) => {
+          prevOnStop?.call(r, ev);
+          finish();
+        };
+        setTimeout(finish, 500);
+        try { r.stop(); } catch { finish(); }
+      });
+      return stopPromise;
     },
 
     level() {

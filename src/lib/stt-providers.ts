@@ -41,8 +41,17 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
   let rec: SpeechRecognitionLike | null = null;
   let active = false;
   let wantActive = false;
+  let endNotified = false;
   let langUsed = langHint;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function notifyEnd() {
+    if (endNotified) return;
+    endNotified = true;
+    if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
+    opts.onEnd();
+  }
 
   function build(c: SpeechRecognitionCtor, lang: string) {
     const r = new c();
@@ -79,7 +88,7 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
           if (!wantActive) return;
           try { r.start(); active = true; } catch { /* already started */ }
         }, 250);
-      } else opts.onEnd();
+      } else notifyEnd();
     };
     return r;
   }
@@ -97,6 +106,8 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
       if (!Ctor) { o.onError({ code: 'unsupported', message: 'Web Speech API unavailable' }); o.onEnd(); return; }
       opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
       wantActive = true;
+      endNotified = false;
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
       // try hi-IN first; fall back to en-IN if the engine rejects the locale
       langUsed = langHint;
       rec = build(Ctor, langUsed);
@@ -107,19 +118,26 @@ export function createBrowserProvider(langHint: string): SttProvider & { support
         try { rec.lang = 'en-IN'; rec.start(); active = true; } catch (e) {
           opts.onError({ code: 'error', message: e instanceof Error ? e.message : 'start failed' });
           wantActive = false;
-          opts.onEnd();
+          notifyEnd();
         }
       }
     },
     stop() {
       wantActive = false;
-      if (restartTimer) clearTimeout(restartTimer);
-      try { rec?.stop(); } catch { /* ignore */ }
-      opts.onEnd();
+      if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+      if (!active || !rec) {
+        notifyEnd();
+        return;
+      }
+      try { rec.stop(); } catch { notifyEnd(); return; }
+      // safety fallback if browser does not fire onend promptly
+      stopTimer = setTimeout(notifyEnd, 350);
     },
     abort() {
       wantActive = false;
-      if (restartTimer) clearTimeout(restartTimer);
+      endNotified = true;
+      if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = null; }
       try { rec?.abort(); } catch { /* ignore */ }
       active = false;
     },
@@ -196,7 +214,7 @@ export function createMockProvider(feed: () => MockFeed): SttProvider {
 // ── server: record now, transcribe via /api/stt (env-configurable) ───────────
 
 export function createServerProvider(
-  getBlob: () => Blob | null,
+  getBlob: () => Promise<Blob | null> | Blob | null,
   langHint: () => string,
 ): SttProvider {
   const opts = {
@@ -205,9 +223,12 @@ export function createServerProvider(
     onEnd: () => undefined as void,
   };
   let running = false;
+  let aborted = false;
+  let fetchCtrl: AbortController | null = null;
 
-  function transcribe() {
-    const blob = getBlob();
+  async function transcribe() {
+    const blob = await getBlob();
+    if (aborted) return;
     const lang = langHint();
     if (!blob) {
       opts.onError({ code: 'no_audio', message: 'no recording available' });
@@ -217,19 +238,23 @@ export function createServerProvider(
     const form = new FormData();
     form.append('audio', blob, 'speech.webm');
     form.append('lang', lang);
-    fetch('/api/stt', { method: 'POST', body: form })
+    fetchCtrl = new AbortController();
+    fetch('/api/stt', { method: 'POST', body: form, signal: fetchCtrl.signal })
       .then(async (res) => {
+        if (aborted) return;
         if (!res.ok) {
           opts.onError({ code: res.status === 501 ? 'not_configured' : 'server_error', message: `HTTP ${res.status}` });
           opts.onEnd();
           return;
         }
         const data = (await res.json()) as { transcript?: string; confidence?: number };
+        if (aborted) return;
         if (!data.transcript) opts.onError({ code: 'no_speech', message: 'empty transcript' });
         else opts.onResult({ transcript: data.transcript, confidence: data.confidence ?? 0.8, lang: detectLang(data.transcript), final: true });
         opts.onEnd();
       })
       .catch((e) => {
+        if (aborted) return;
         opts.onError({ code: 'network', message: e instanceof Error ? e.message : 'fetch failed' });
         opts.onEnd();
       });
@@ -240,16 +265,20 @@ export function createServerProvider(
     start(o) {
       opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
       running = true;
+      aborted = false;
       // audio is captured by the AudioEngine while running; transcription
       // happens on stop() when the blob is complete.
     },
     stop() {
       if (!running) { opts.onEnd(); return; }
       running = false;
-      transcribe();
+      void transcribe();
     },
     abort() {
       running = false;
+      aborted = true;
+      fetchCtrl?.abort();
+      fetchCtrl = null;
     },
   };
 }
@@ -264,7 +293,7 @@ export interface ProviderBundle {
 
 export function createSttProvider(requested: 'browser' | 'mock' | 'server', langHint: string, opts: {
   mockFeed: () => MockFeed;
-  serverBlob: () => Blob | null;
+  serverBlob: () => Promise<Blob | null> | Blob | null;
 }): ProviderBundle {
   if (requested === 'browser') {
     const p = createBrowserProvider(langHint);
