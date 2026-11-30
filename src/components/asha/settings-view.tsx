@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useApp } from '@/lib/app-context';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -22,12 +22,17 @@ export function SettingsView() {
   const [workerId, setWorkerId] = useState(s.workerId);
   const [villageInput, setVillageInput] = useState('');
   const [savedTick, setSavedTick] = useState(0);
+  const tickTimers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const en = s.uiLang === 'en';
+
+  useEffect(() => { setWorkerId(s.workerId); }, [s.workerId]);
+  useEffect(() => () => { tickTimers.current.forEach(clearTimeout); }, []);
 
   const save = (patch: Parameters<typeof actions.saveSettings>[0]) => {
     actions.saveSettings(patch);
     setSavedTick(t => t + 1);
-    setTimeout(() => setSavedTick(t => t - 1), 1200);
+    const id = setTimeout(() => setSavedTick(t => Math.max(0, t - 1)), 1200);
+    tickTimers.current.push(id);
   };
 
   const row = (label: string, desc: string, control: React.ReactNode) => (

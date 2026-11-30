@@ -68,6 +68,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const settingsRef = useRef(settings);
   const onlineRef = useRef(true);
+  const syncingRef = useRef(false);
   const feedRef = useRef<{ steps: DemoStep[]; lastFieldConfidence?: Record<string, number> }>({ steps: [] });
   const flowRef = useRef<VoiceFlow | null>(null);
   const [flowAudio, setFlowAudio] = useState<AudioEngine | null>(null);
@@ -82,12 +83,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const runSync = useCallback(async (quiet = true) => {
+    if (syncingRef.current) return;
     const pending = (await getAllVisits()).filter((v) => v.sync_status !== 'synced');
     if (!pending.length) return;
+    syncingRef.current = true;
     if (!quiet) setSyncing(true);
-    await syncNow(settingsRef.current);
-    await refreshRecords();
-    if (!quiet) setSyncing(false);
+    try {
+      await syncNow(settingsRef.current);
+      await refreshRecords();
+    } finally {
+      syncingRef.current = false;
+      if (!quiet) setSyncing(false);
+    }
   }, [refreshRecords]);
 
   // ── init ────────────────────────────────────────────────────────────────────
@@ -132,7 +139,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       },
       saveVisitWithAudio: async (rec, blob) => {
         await putVisit(rec);
-        if (blob) await putAudio(rec.visit_id, blob, 'audio/webm');
+        if (blob) await putAudio(rec.visit_id, blob, blob.type || flow.audio.mime() || 'audio/webm');
       },
       extractApi: async (transcript, langHint, useLLM): Promise<(ExtractResult & { engine: 'rules' | 'llm'; language_detected?: DetectedLang }) | null> => {
         try {
@@ -153,7 +160,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     flowRef.current = flow;
     setFlowAudio(flow.audio);
     setFlowState(flow.getState());
-    return () => { unsub(); flowRef.current = null; };
+    return () => {
+      unsub();
+      flow.stopWakeWord();
+      flow.abort();
+      flowRef.current = null;
+    };
   }, [ready, refreshRecords, runSync]);
 
   // wake word only while idle on home
@@ -201,10 +213,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await refreshRecords();
     },
     syncManual: async () => {
-      setSyncing(true);
-      await syncNow(settingsRef.current);
-      await refreshRecords();
-      setSyncing(false);
+      await runSync(false);
     },
     setScenario: (id) => {
       setScenarioIdState(id);
@@ -222,7 +231,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false };
       }
     },
-  }), [refreshRecords, scenarioId]);
+  }), [refreshRecords, runSync, scenarioId]);
 
   // when the edit sheet is requested, show it (RecordView listens to flow.editRequest)
   const state: AppState = { ready, settings, consent, records, online, syncing, pendingSync, view, flow: flowState, flowAudio, scenarioId };

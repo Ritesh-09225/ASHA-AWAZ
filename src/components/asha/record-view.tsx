@@ -66,7 +66,7 @@ function ConfirmCard({ draft, unsure, flagged, reasons }: { draft: VisitRecord; 
         {flagged && <DangerBanner hi={!en} />}
         <div className="grid grid-cols-2 gap-2">
           <FieldCell label={en ? 'Name' : 'नाम'} value={draft.patient_name ?? ''} unsure={isUnsure('patient_name')} />
-          <FieldCell label={en ? 'Category' : 'श्रेणी'} value={draft.category ? CATEGORY_LABELS[draft.category].hi : ''} unsure={isUnsure('category')} />
+          <FieldCell label={en ? 'Category' : 'श्रेणी'} value={draft.category ? CATEGORY_LABELS[draft.category][en ? 'en' : 'hi'] : ''} unsure={isUnsure('category')} />
           <FieldCell label={en ? 'Pregnancy months' : 'गर्भ के महीने'} value={draft.pregnancy_months != null ? String(draft.pregnancy_months) : ''} unsure={isUnsure('pregnancy_months')} />
           <FieldCell label={en ? 'Age' : 'उम्र'} value={draft.age_years != null ? String(draft.age_years) : ''} unsure={isUnsure('age_years')} />
           <FieldCell label={en ? 'BP' : 'बीपी'} value={bpLabel} unsure={isUnsure('bp_systolic') || isUnsure('bp_diastolic')} />
@@ -75,21 +75,21 @@ function ConfirmCard({ draft, unsure, flagged, reasons }: { draft: VisitRecord; 
         {(draft.immunization_given.length > 0 || draft.symptoms.length > 0) && (
           <div className="flex flex-wrap gap-1.5">
             {draft.immunization_given.map((i) => (
-              <Badge key={i} variant="secondary">{IMMUNIZATION_LABELS[i] ?? i}</Badge>
+              <Badge key={i} variant="secondary">{en ? i : (IMMUNIZATION_LABELS[i] ?? i)}</Badge>
             ))}
             {draft.symptoms.map((i) => (
               <Badge key={i} variant="secondary" className={cn((i === 'bleeding' || i === 'fast_breathing' || i === 'not_feeding') && 'bg-red-100 text-red-800')}>
-                {SYMPTOM_LABELS[i] ?? i}
+                {en ? i.replace(/_/g, ' ') : (SYMPTOM_LABELS[i] ?? i)}
               </Badge>
             ))}
           </div>
         )}
         <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
           {draft.referral_to && draft.referral_to !== 'none' && (
-            <span>{en ? 'Referred' : 'रेफर'}: {REFERRAL_LABELS[draft.referral_to]?.hi}</span>
+            <span>{en ? 'Referred' : 'रेफर'}: {REFERRAL_LABELS[draft.referral_to]?.[en ? 'en' : 'hi'] ?? draft.referral_to}</span>
           )}
           {draft.village_or_hamlet && <span>· {en ? 'Village' : 'गांव'}: {draft.village_or_hamlet}</span>}
-          {reasons.length > 0 && <span>· {reasons.map((r) => (r === 'high_bp' ? 'बीपी ज़्यादा' : r)).join(', ')}</span>}
+          {reasons.length > 0 && <span>· {reasons.map((r) => (!en && r === 'high_bp' ? 'बीपी ज़्यादा' : r)).join(', ')}</span>}
         </div>
         {draft.needs_review && (
           <p className="rounded-lg bg-amber-50 p-2 text-sm font-semibold text-amber-800">

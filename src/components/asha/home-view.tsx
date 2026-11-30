@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { DemoPanel } from '@/components/asha/demo-panel';
 import { VisitStatusChip } from '@/components/asha/visit-status-chip';
 import { CATEGORY_LABELS } from '@/lib/types';
+import { localDateStr } from '@/lib/date';
 import { cn } from '@/lib/utils';
 
 export function HomeView() {
@@ -14,7 +15,8 @@ export function HomeView() {
   const en = state.settings.uiLang === 'en';
   const flowActive = !!state.flow && state.flow.phase !== 'idle';
 
-  const today = state.records.filter((v) => v.timestamp.slice(0, 10) === new Date().toISOString().slice(0, 10));
+  const todayStr = localDateStr();
+  const today = state.records.filter((v) => localDateStr(new Date(v.timestamp)) === todayStr);
   const flaggedToday = today.filter((v) => v.flagged).length;
 
   const langToggle = (

@@ -6,7 +6,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import type { VisitRecord } from '@/lib/types';
 import { CATEGORY_LABELS, REFERRAL_LABELS } from '@/lib/types';
-import { Button } from '@/components/ui/button';
+import { localDateStr } from '@/lib/date';
+import { Button, buttonVariants } from '@/components/ui/button';
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
@@ -44,12 +45,12 @@ export function SupervisorView({ standalone = false }: Props) {
   useEffect(() => { void load(); }, [load]);
 
   const villages = useMemo(() => [...new Set(visits.map((v) => v.village_or_hamlet).filter((v): v is string => !!v))].sort(), [visits]);
-  const dates = useMemo(() => [...new Set(visits.map((v) => v.timestamp.slice(0, 10)))].sort().reverse(), [visits]);
+  const dates = useMemo(() => [...new Set(visits.map((v) => localDateStr(new Date(v.timestamp))))].sort().reverse(), [visits]);
 
   const filtered = useMemo(() => {
     return visits
       .filter((v) => (village === 'all' || v.village_or_hamlet === village))
-      .filter((v) => (date === 'all' || v.timestamp.slice(0, 10) === date))
+      .filter((v) => (date === 'all' || localDateStr(new Date(v.timestamp)) === date))
       .sort((a, b) => Number(!!b.flagged) - Number(!!a.flagged) || b.timestamp.localeCompare(a.timestamp));
   }, [visits, village, date]);
 
@@ -108,10 +109,8 @@ export function SupervisorView({ standalone = false }: Props) {
           <Button variant="outline" size="sm" className="asha-touch" onClick={() => void load()}>
             <RefreshCw className="h-4 w-4" /> रिफ्रेश
           </Button>
-          <a href="/api/visits/csv" download>
-            <Button variant="outline" size="sm" className="asha-touch">
-              <Download className="h-4 w-4" /> CSV
-            </Button>
+          <a href="/api/visits/csv" download className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'asha-touch')}>
+            <Download className="h-4 w-4" /> CSV
           </a>
           <Button variant="outline" size="sm" className="asha-touch" onClick={() => void seed()} disabled={syncingSeed}>
             <Database className="h-4 w-4" /> डेमो डेटा
@@ -169,7 +168,7 @@ export function SupervisorView({ standalone = false }: Props) {
                     </TableCell>
                     <TableCell>{v.village_or_hamlet ?? '—'}</TableCell>
                     <TableCell className="whitespace-nowrap">
-                      {v.timestamp.slice(0, 10)} · {new Date(v.timestamp).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                      {localDateStr(new Date(v.timestamp))} · {new Date(v.timestamp).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1">
