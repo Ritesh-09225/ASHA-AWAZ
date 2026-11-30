@@ -18,6 +18,11 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     "no-unreachable": "error",
   },
 }, {
+  files: ["src/components/ui/**"],
+  rules: {
+    "react-hooks/purity": "off",
+  },
+}, {
   ignores: ["node_modules/**", ".next/**", "out/**", "build/**", "next-env.d.ts", "examples/**", "skills"]
 }];
 

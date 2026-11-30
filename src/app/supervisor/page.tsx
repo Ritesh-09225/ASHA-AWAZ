@@ -3,6 +3,7 @@
 // Standalone supervisor route (/supervisor) for the ANM's desktop/laptop.
 // Reads only from the synced server database — never from the phone.
 
+import Link from 'next/link';
 import { SupervisorView } from '@/components/asha/supervisor-view';
 import { Mic } from 'lucide-react';
 
@@ -18,9 +19,9 @@ export default function SupervisorPage() {
             <p className="text-lg font-bold leading-tight">आशा आवाज़ — सुपरवाइज़र</p>
             <p className="text-xs text-muted-foreground">ASHA Awaaz · flagged cases first · synced from workers&apos; phones</p>
           </div>
-          <a href="/" className="ml-auto text-sm font-semibold text-primary underline">
+          <Link href="/" className="ml-auto text-sm font-semibold text-primary underline">
             वर्कर ऐप →
-          </a>
+          </Link>
         </div>
       </header>
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6">

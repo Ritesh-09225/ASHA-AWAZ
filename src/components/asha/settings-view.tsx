@@ -19,13 +19,13 @@ import { cn } from '@/lib/utils';
 export function SettingsView() {
   const { state, actions } = useApp();
   const s = state.settings;
-  const [workerId, setWorkerId] = useState(s.workerId);
+  const [workerIdDraft, setWorkerIdDraft] = useState<string | null>(null);
   const [villageInput, setVillageInput] = useState('');
   const [savedTick, setSavedTick] = useState(0);
   const tickTimers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const en = s.uiLang === 'en';
+  const workerId = workerIdDraft ?? s.workerId;
 
-  useEffect(() => { setWorkerId(s.workerId); }, [s.workerId]);
   useEffect(() => () => { tickTimers.current.forEach(clearTimeout); }, []);
 
   const save = (patch: Parameters<typeof actions.saveSettings>[0]) => {
@@ -59,8 +59,8 @@ export function SettingsView() {
           <div className="space-y-1">
             <Label>{en ? 'Worker ID' : 'कार्यकर्ता आईडी'}</Label>
             <div className="flex gap-2">
-              <Input className="asha-touch" value={workerId} onChange={(e) => setWorkerId(e.target.value)} />
-              <Button size="lg" className="asha-touch" onClick={() => save({ workerId: workerId.trim() || 'ASHA-001' })}>
+              <Input className="asha-touch" value={workerId} onChange={(e) => setWorkerIdDraft(e.target.value)} />
+              <Button size="lg" className="asha-touch" onClick={() => { save({ workerId: workerId.trim() || 'ASHA-001' }); setWorkerIdDraft(null); }}>
                 <Save className="h-4 w-4" />
               </Button>
             </div>
