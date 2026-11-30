@@ -1,0 +1,50 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// Server-side store for synced visit records (supervisor dashboard).
+// The phone is the source of truth until sync; records upsert by visitId.
+model Visit {
+  id               String   @id @default(cuid())
+  visitId          String   @unique
+  timestamp        DateTime
+  workerId         String
+  workerName       String?
+  patientName      String?
+  ageYears         Int?
+  category         String?
+  pregnancyMonths  Int?
+  bpSystolic       Int?
+  bpDiastolic      Int?
+  weightKg         Float?
+  immunizationJson String   @default("[]")
+  symptomsJson     String   @default("[]")
+  dangerSignsJson  String   @default("[]")
+  actionTaken      String?
+  referralTo       String?
+  followUpDate     String?
+  villageOrHamlet  String?
+  rawTranscript    String?
+  languageDetected String?
+  fieldConfidenceJson String @default("{}")
+  needsReview      Boolean  @default(false)
+  flagged          Boolean  @default(false)
+  flagReasonsJson  String   @default("[]")
+  audioId          String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+// Audio blobs uploaded during sync (optional, controlled by setting).
+model VisitAudio {
+  id        String   @id @default(cuid())
+  visitId   String   @unique
+  mimeType  String
+  data      Bytes
+  createdAt DateTime @default(now())
+}

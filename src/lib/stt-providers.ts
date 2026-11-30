@@ -1,0 +1,278 @@
+// ─── STT providers behind one interface: transcribe(audio, langHint) ─────────
+//   browser — Web Speech API (hi-IN with en-IN fallback), streaming + interim
+//   mock    — canned transcripts, word-by-word streaming (works with no mic/key)
+//   server  — records locally, POSTs audio to /api/stt (env-configurable swap)
+// Adding a new provider = implementing SttProvider + registering it here.
+
+import type { DemoStep, DetectedLang, SttProvider, SttResult } from '@/lib/types';
+import { DEMO_SCENARIOS, MOCK_DEFAULT_CONFIRM } from '@/lib/demo-scenarios';
+import { detectLang } from '@/lib/languages';
+
+// ── browser: Web Speech API ──────────────────────────────────────────────────
+
+interface SpeechRecognitionLike extends EventTarget {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start(): void;
+  stop(): void;
+  abort(): void;
+  onresult: ((ev: { resultIndex: number; results: { length: number; [i: number]: { isFinal: boolean; 0: { transcript: string; confidence: number } } } }) => void) | null;
+  onerror: ((ev: { error: string }) => void) | null;
+  onend: (() => void) | null;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { SpeechRecognition?: SpeechRecognitionCtor; webkitSpeechRecognition?: SpeechRecognitionCtor };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+export function browserSttSupported(): boolean {
+  return getRecognitionCtor() !== null;
+}
+
+export function createBrowserProvider(langHint: string): SttProvider & { supported: boolean } {
+  const Ctor = getRecognitionCtor();
+  const supported = !!Ctor;
+  let rec: SpeechRecognitionLike | null = null;
+  let active = false;
+  let wantActive = false;
+  let langUsed = langHint;
+  let restartTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function build(c: SpeechRecognitionCtor, lang: string) {
+    const r = new c();
+    r.lang = lang;
+    r.continuous = true;
+    r.interimResults = true;
+    r.maxAlternatives = 1;
+    r.onresult = (ev) => {
+      if (!active && !wantActive) return;
+      let interim = '';
+      let finalText = '';
+      let conf = 0;
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        if (res.isFinal) { finalText += res[0].transcript + ' '; conf = Math.max(conf, res[0].confidence || 0.7); }
+        else interim += res[0].transcript;
+      }
+      if (interim) opts.onResult({ transcript: interim, confidence: 0, lang: detectLang(interim), final: false });
+      if (finalText.trim()) opts.onResult({ transcript: finalText.trim(), confidence: conf || 0.75, lang: detectLang(finalText), final: true });
+    };
+    r.onerror = (ev) => {
+      const code = ev.error === 'not-allowed' || ev.error === 'service-not-allowed' ? 'mic_denied'
+        : ev.error === 'no-speech' ? 'no_speech'
+        : ev.error === 'audio-capture' ? 'mic_unavailable'
+        : ev.error === 'network' ? 'network' : 'error';
+      if (code === 'no_speech') return; // restart handled on end
+      opts.onError({ code, message: ev.error });
+    };
+    r.onend = () => {
+      active = false;
+      // Chrome ends the session after pauses — keep it alive while she speaks
+      if (wantActive) {
+        restartTimer = setTimeout(() => {
+          if (!wantActive) return;
+          try { r.start(); active = true; } catch { /* already started */ }
+        }, 250);
+      } else opts.onEnd();
+    };
+    return r;
+  }
+
+  const opts = {
+    onResult: (_r: SttResult) => undefined as void,
+    onError: (_e: { code: string; message?: string }) => undefined as void,
+    onEnd: () => undefined as void,
+  };
+
+  return {
+    name: 'browser',
+    supported,
+    start(o) {
+      if (!Ctor) { o.onError({ code: 'unsupported', message: 'Web Speech API unavailable' }); o.onEnd(); return; }
+      opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
+      wantActive = true;
+      // try hi-IN first; fall back to en-IN if the engine rejects the locale
+      langUsed = langHint;
+      rec = build(Ctor, langUsed);
+      try {
+        rec.start();
+        active = true;
+      } catch {
+        try { rec.lang = 'en-IN'; rec.start(); active = true; } catch (e) {
+          opts.onError({ code: 'error', message: e instanceof Error ? e.message : 'start failed' });
+          wantActive = false;
+          opts.onEnd();
+        }
+      }
+    },
+    stop() {
+      wantActive = false;
+      if (restartTimer) clearTimeout(restartTimer);
+      try { rec?.stop(); } catch { /* ignore */ }
+      opts.onEnd();
+    },
+    abort() {
+      wantActive = false;
+      if (restartTimer) clearTimeout(restartTimer);
+      try { rec?.abort(); } catch { /* ignore */ }
+      active = false;
+    },
+  };
+}
+
+// ── mock: canned demo transcripts ────────────────────────────────────────────
+
+export interface MockFeed {
+  /** ordered steps consumed by start(); undefined → default confirm */
+  steps: DemoStep[];
+  /** field-confidence override of the step being played (read by the flow) */
+  lastFieldConfidence?: Record<string, number>;
+  /** live waveform simulation level (0..1) reported via onLevel */
+  onLevel?: (level: number) => void;
+}
+
+export function createMockProvider(feed: () => MockFeed): SttProvider {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let cancelled = false;
+  const opts = {
+    onResult: (_r: SttResult) => undefined as void,
+    onError: (_e: { code: string; message?: string }) => undefined as void,
+    onEnd: () => undefined as void,
+  };
+
+  function streamStep(step: { transcript: string; confidence: number; lang: DetectedLang }) {
+    const words = step.transcript.split(/\s+/);
+    let i = 0;
+    const tick = () => {
+      if (cancelled) return;
+      i++;
+      const partial = words.slice(0, i).join(' ');
+      if (i < words.length) {
+        opts.onResult({ transcript: partial, confidence: 0, lang: step.lang, final: false });
+        feed().onLevel?.(0.25 + Math.random() * 0.45);
+        timer = setTimeout(tick, 170);
+      } else {
+        opts.onResult({ transcript: step.transcript, confidence: step.confidence, lang: detectLang(step.transcript), final: true });
+        feed().onLevel?.(0.05);
+        timer = setTimeout(() => { if (!cancelled) { cancelled = true; opts.onEnd(); } }, 400);
+      }
+    };
+    tick();
+  }
+
+  return {
+    name: 'mock',
+    start(o) {
+      opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
+      cancelled = false;
+      const f = feed();
+      const step = f.steps.shift();
+      f.lastFieldConfidence = step?.fieldConfidence;
+      // simulate a beat of silence before she starts
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        if (step) streamStep(step);
+        else streamStep({ ...MOCK_DEFAULT_CONFIRM, lang: 'hinglish' });
+      }, 600);
+    },
+    stop() {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      opts.onEnd();
+    },
+    abort() {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+// ── server: record now, transcribe via /api/stt (env-configurable) ───────────
+
+export function createServerProvider(
+  getBlob: () => Blob | null,
+  langHint: () => string,
+): SttProvider {
+  const opts = {
+    onResult: (_r: SttResult) => undefined as void,
+    onError: (_e: { code: string; message?: string }) => undefined as void,
+    onEnd: () => undefined as void,
+  };
+  let running = false;
+
+  function transcribe() {
+    const blob = getBlob();
+    const lang = langHint();
+    if (!blob) {
+      opts.onError({ code: 'no_audio', message: 'no recording available' });
+      opts.onEnd();
+      return;
+    }
+    const form = new FormData();
+    form.append('audio', blob, 'speech.webm');
+    form.append('lang', lang);
+    fetch('/api/stt', { method: 'POST', body: form })
+      .then(async (res) => {
+        if (!res.ok) {
+          opts.onError({ code: res.status === 501 ? 'not_configured' : 'server_error', message: `HTTP ${res.status}` });
+          opts.onEnd();
+          return;
+        }
+        const data = (await res.json()) as { transcript?: string; confidence?: number };
+        if (!data.transcript) opts.onError({ code: 'no_speech', message: 'empty transcript' });
+        else opts.onResult({ transcript: data.transcript, confidence: data.confidence ?? 0.8, lang: detectLang(data.transcript), final: true });
+        opts.onEnd();
+      })
+      .catch((e) => {
+        opts.onError({ code: 'network', message: e instanceof Error ? e.message : 'fetch failed' });
+        opts.onEnd();
+      });
+  }
+
+  return {
+    name: 'server',
+    start(o) {
+      opts.onResult = o.onResult; opts.onError = o.onError; opts.onEnd = o.onEnd;
+      running = true;
+      // audio is captured by the AudioEngine while running; transcription
+      // happens on stop() when the blob is complete.
+    },
+    stop() {
+      if (!running) { opts.onEnd(); return; }
+      running = false;
+      transcribe();
+    },
+    abort() {
+      running = false;
+    },
+  };
+}
+
+// ── factory ──────────────────────────────────────────────────────────────────
+
+export interface ProviderBundle {
+  provider: SttProvider;
+  actual: 'browser' | 'mock' | 'server';
+  fallbackNote: string | null; // set when browser was unavailable → mock used
+}
+
+export function createSttProvider(requested: 'browser' | 'mock' | 'server', langHint: string, opts: {
+  mockFeed: () => MockFeed;
+  serverBlob: () => Blob | null;
+}): ProviderBundle {
+  if (requested === 'browser') {
+    const p = createBrowserProvider(langHint);
+    if (p.supported) return { provider: p, actual: 'browser', fallbackNote: null };
+    return { provider: createMockProvider(opts.mockFeed), actual: 'mock', fallbackNote: 'browser' };
+  }
+  if (requested === 'server') {
+    return { provider: createServerProvider(opts.serverBlob, () => langHint), actual: 'server', fallbackNote: null };
+  }
+  return { provider: createMockProvider(opts.mockFeed), actual: 'mock', fallbackNote: null };
+}
