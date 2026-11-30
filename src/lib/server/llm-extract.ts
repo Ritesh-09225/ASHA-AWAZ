@@ -119,7 +119,7 @@ async function viaSandboxSDK(transcript: string, villages: string[], langHint: s
   const completion = await Promise.race([
     zai.chat.completions.create({
       messages: [
-        { role: 'assistant', content: SYSTEM_PROMPT },
+        { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user', content: `Language hint: ${langHint}\nKnown villages: ${villages.join(', ') || 'none'}\n\nTranscript:\n${transcript}` },
       ],
       thinking: { type: 'disabled' },

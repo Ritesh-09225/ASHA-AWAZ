@@ -10,9 +10,6 @@ export async function POST(_req: NextRequest) {
   try {
     let inserted = 0;
     for (const rec of SEED_VISITS) {
-      const exists = await db.visit.findUnique({ where: { visitId: rec.visit_id } });
-      if (exists) continue;
-      await db.visit.create({ data: toDb(rec) });
       if (rec.audio_blob_ref === rec.visit_id) {
         const bytes = seedAudioBytes(2);
         await db.visitAudio.upsert({
@@ -21,6 +18,9 @@ export async function POST(_req: NextRequest) {
           create: { visitId: rec.visit_id, mimeType: SEED_AUDIO_MIME, data: Buffer.from(bytes) },
         });
       }
+      const exists = await db.visit.findUnique({ where: { visitId: rec.visit_id } });
+      if (exists) continue;
+      await db.visit.create({ data: toDb(rec) });
       inserted++;
     }
     return NextResponse.json({ ok: true, inserted, total: SEED_VISITS.length });

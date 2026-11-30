@@ -1,6 +1,7 @@
 // GET /api/visits/csv — CSV export for the supervisor dashboard.
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { escapeCsvCell } from '@/lib/server/csv';
 import { fromDb, type VisitRow } from '@/lib/server/visit-mapper';
 
 const HEADERS = [
@@ -9,11 +10,6 @@ const HEADERS = [
   'symptoms', 'danger_signs', 'action_taken', 'referral_to', 'follow_up_date',
   'village_or_hamlet', 'language_detected', 'needs_review', 'flagged', 'flag_reasons', 'raw_transcript',
 ];
-
-function esc(v: unknown): string {
-  const s = v == null ? '' : String(v);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
 
 export async function GET() {
   try {
@@ -27,7 +23,7 @@ export async function GET() {
         (v.immunization_given ?? []).join('|'), (v.symptoms ?? []).join('|'), (v.danger_signs ?? []).join('|'),
         v.action_taken, v.referral_to, v.follow_up_date, v.village_or_hamlet, v.language_detected,
         v.needs_review ? 'yes' : 'no', v.flagged ? 'yes' : 'no', (v.flag_reasons ?? []).join('|'), v.raw_transcript,
-      ].map(esc).join(','));
+      ].map(escapeCsvCell).join(','));
     }
     return new NextResponse('\uFEFF' + lines.join('\n'), {
       headers: {

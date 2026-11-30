@@ -100,7 +100,7 @@ export const SEED_VISITS: SeedVisit[] = [
   },
 ];
 
-export const SEED_AUDIO_MIME = 'audio/webm';
+export const SEED_AUDIO_MIME = 'audio/wav';
 export function seedAudioBytes(seconds = 2): Uint8Array {
   // tiny synthetic WAV (silence with a soft tone) so replay works in the demo
   const rate = 8000;

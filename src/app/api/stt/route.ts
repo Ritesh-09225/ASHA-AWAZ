@@ -8,6 +8,9 @@
 // back (the adapter below normalizes a few common response shapes).
 import { NextRequest, NextResponse } from 'next/server';
 
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+const VALID_LANGS = new Set(['hi-IN', 'en-IN', 'hi', 'en']);
+
 export async function POST(req: NextRequest) {
   if (!process.env.STT_SERVER_URL) {
     return NextResponse.json(
@@ -19,9 +22,12 @@ export async function POST(req: NextRequest) {
     const form = await req.formData();
     const upstream = new FormData();
     const audio = form.get('audio');
-    if (!(audio instanceof Blob)) return NextResponse.json({ error: 'audio file required' }, { status: 400 });
+    if (!(audio instanceof Blob) || audio.size === 0) return NextResponse.json({ error: 'audio file required' }, { status: 400 });
+    if (audio.size > MAX_AUDIO_BYTES) return NextResponse.json({ error: 'audio file too large' }, { status: 413 });
+    const rawLang = String(form.get('lang') ?? 'hi-IN');
+    const lang = VALID_LANGS.has(rawLang) ? rawLang : 'hi-IN';
     upstream.append('audio', audio, 'speech.webm');
-    upstream.append('lang', String(form.get('lang') ?? 'hi-IN'));
+    upstream.append('lang', lang);
 
     const headers: Record<string, string> = {};
     if (process.env.STT_API_KEY) headers.authorization = `Bearer ${process.env.STT_API_KEY}`;
