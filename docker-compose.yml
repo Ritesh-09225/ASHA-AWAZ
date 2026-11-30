@@ -1,0 +1,33 @@
+services:
+  asha-awaaz:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: asha-awaaz
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      DATABASE_URL: "file:/app/db/custom.db"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      STT_SERVER_URL: "${STT_SERVER_URL:-}"
+      STT_API_KEY: "${STT_API_KEY:-}"
+    volumes:
+      - asha_db:/app/db
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/visits?ping=1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  asha_db:
