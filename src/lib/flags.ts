@@ -29,8 +29,13 @@ export function computeFlags(rec: Partial<VisitRecord>, t: FlagThresholds): { fl
   // newborn not feeding
   if (t.newbornNotFeeding && cat === 'newborn' && rec.symptoms?.includes('not_feeding')) reasons.push('newborn_not_feeding');
 
-  // any explicitly extracted danger signs pass through
+  // any explicitly extracted danger signs pass through (except stale high_bp when measured BP is normal)
+  const hasBp = rec.bp_systolic != null || rec.bp_diastolic != null;
+  const bpHigh =
+    (rec.bp_systolic != null && rec.bp_systolic >= t.bpSystolic) ||
+    (rec.bp_diastolic != null && rec.bp_diastolic >= t.bpDiastolic);
   for (const d of rec.danger_signs ?? []) {
+    if (d === 'high_bp' && hasBp && !bpHigh) continue;
     if (!reasons.includes(d)) reasons.push(d);
   }
 

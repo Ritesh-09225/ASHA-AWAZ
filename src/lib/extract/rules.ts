@@ -2,6 +2,7 @@
 // Deterministic, offline, covers the acceptance-test phrases. Used as the
 // default extractor (no API key needed) and as the LLM fallback.
 
+import { localDateStr } from '@/lib/date';
 import { dialectPhraseMap } from '@/lib/languages';
 import { normalizeText, CANON } from '@/lib/normalize';
 import { parseNumberAt } from '@/lib/numbers';
@@ -9,13 +10,24 @@ import { translit } from '@/lib/translit';
 import type { ExtractResult, ReferralTo, VisitCategory, VisitRecord } from '@/lib/types';
 
 const NAME_STOPWORDS = new Set([
-  'aarti', 'visit', 'today', 'bhaiya', 'please', 'okay', 'haan', 'nahi',
+  'aarti', 'visit', 'today', 'bhaiya', 'please', 'okay', 'haan', 'han', 'nahi', 'nahin', 'na',
+  'yes', 'no', 'none', 'sahi', 'galat', 'dobara', 'ruko', 'rukiye', 'rukije', 'doctor', 'hospital',
+  'fever', 'cough', 'cold', 'bleeding', 'headache', 'weakness', 'weight', 'age', 'pregnant', 'newborn', 'child',
+  'polio', 'refer', 'referred', 'given',
   // Hindi/Hinglish function words that precede names
   'ki', 'ka', 'ke', 'ko', 'se', 'mein', 'me', 'aur', 'hai', 'tha', 'thi',
-  // measure words that often sit next to particles ("सात महीने की")
-  'महीने', 'महीना', 'साल', 'वर्ष', 'दिन', 'किलो', 'किलोग्राम', 'बाई', 'सौ',
-  'बताइए', 'आज', 'कल', 'विज़िट', 'विजिट', 'गांव', 'बुखार', 'वज़न', 'उम्र',
-  'गर्भवती', 'पेट', 'उम्मीद', 'शिशु', 'बच्चा', 'बच्चे', 'बच्ची', 'नवजात',
+  // measure, vital, clinical, and number words (never patient names)
+  'महीने', 'महीना', 'साल', 'वर्ष', 'दिन', 'किलो', 'किलोग्राम', 'बाई', 'सौ', 'हजार', 'हज़ार',
+  'एक', 'दो', 'तीन', 'चार', 'पांच', 'पाँच', 'छह', 'सात', 'आठ', 'नौ', 'दस', 'बीस',
+  'सवा', 'साढ़े', 'डेढ़', 'ढाई', 'पौने',
+  'बताइए', 'आज', 'कल', 'विज़िट', 'विजिट', 'गांव', 'गाँव', 'ग्राम',
+  'बुखार', 'बुख़ार', 'खांसी', 'खाँसी', 'सर्दी', 'जुकाम', 'दस्त', 'उल्टी', 'सिरदर्द', 'कमजोरी',
+  'चक्कर', 'सूजन', 'खून', 'ख़ून', 'सांस', 'साँस', 'दर्द', 'दूध',
+  'वज़न', 'वजन', 'उम्र', 'उमर', 'बीपी', 'ब्लड', 'ब्लडप्रेशर',
+  'टीका', 'दवा', 'पोलियो', 'टीटी', 'बीसीजी', 'खसरा', 'पेंटा', 'रोटा',
+  'गर्भवती', 'गरभिन', 'गर्भिन', 'पेट', 'उम्मीद', 'शिशु', 'बच्चा', 'बच्चे', 'बच्ची', 'नवजात', 'किशोर', 'किशोरी',
+  'रेफर', 'रेफ़र', 'भेजा', 'दिया', 'दी', 'लगाया', 'रही', 'रहा', 'गया', 'नहीं', 'कोई',
+  'पीएचसी', 'सीएचसी', 'एएनएम', 'अस्पताल',
   'name', 'naam', 'रोगी', 'मरीज़', 'और', 'यह', 'ये', 'वो', 'phc', 'chc', 'anm', 'bp',
 ]);
 
@@ -145,7 +157,7 @@ export function ruleExtract(transcript: string, villages: string[] = []): Extrac
     }
   }
 
-  // ── pregnancy months: "<num> MONTH" near PREGNANT
+  // ── pregnancy months: "<num> MONTH" (only for pregnant_woman or uncategorized clarification)
   let months: number | null = null;
   let monthsConf = 0;
   for (let i = 0; i < T.length; i++) {
@@ -160,10 +172,6 @@ export function ruleExtract(transcript: string, villages: string[] = []): Extrac
       }
       if (months != null) break;
     }
-  }
-  if (months != null) {
-    fields.pregnancy_months = months;
-    conf.pregnancy_months = monthsConf;
   }
 
   // ── child age in months → category
@@ -192,6 +200,10 @@ export function ruleExtract(transcript: string, villages: string[] = []): Extrac
     fields.category = category;
     conf.category = catConf;
     if (category === 'pregnant_woman' && months != null) conf.category = Math.max(catConf, 0.95);
+  }
+  if (months != null && (category === 'pregnant_woman' || category === '')) {
+    fields.pregnancy_months = months;
+    conf.pregnancy_months = monthsConf;
   }
 
   // ── immunization: V_X within 3 tokens before VACCINE/GIVEN
@@ -222,7 +234,10 @@ export function ruleExtract(transcript: string, villages: string[] = []): Extrac
     [CANON.FAST_BREATHING, 'fast_breathing'], [CANON.BLEEDING, 'bleeding'], [CANON.DIZZY, 'dizziness'],
     [CANON.SWELLING, 'swelling'], [CANON.NOT_FEEDING, 'not_feeding'],
   ];
-  for (const [tok, id] of symptomTokens) if (T.includes(tok)) symptoms.push(id);
+  for (const [tok, id] of symptomTokens) {
+    const present = T.some((t, idx) => t === tok && T[idx - 1] !== CANON.NO && T[idx + 1] !== CANON.NO);
+    if (present) symptoms.push(id);
+  }
   if (symptoms.length) {
     fields.symptoms = symptoms;
     conf.symptoms = 0.85;
@@ -280,7 +295,7 @@ export function ruleExtract(transcript: string, villages: string[] = []): Extrac
   if (/(हफ्ते|सप्ताह|week)/i.test(nt.original)) {
     const d = new Date();
     d.setDate(d.getDate() + 7);
-    fields.follow_up_date = d.toISOString().slice(0, 10);
+    fields.follow_up_date = localDateStr(d);
     conf.follow_up_date = 0.6;
   }
 
