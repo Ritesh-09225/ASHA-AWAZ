@@ -96,5 +96,24 @@ const rn = ruleExtract('सुनीता सात महीने की ग�
 eq('name not measure word', rn.fields.patient_name, 'सुनीता');
 eq('name confidence high', (rn.field_confidence.patient_name ?? 0) >= 0.7, true);
 
+console.log('— Regression: newborn age in months is not pregnancy_months —');
+eq('newborn has no pregnancy_months', r2.fields.pregnancy_months, undefined);
+
+console.log('— Regression: Devanagari clinical word BP not extracted as name —');
+const rbp = ruleExtract('बीपी एक सौ साठ बाई सौ रही', villages);
+eq('BP not extracted as name', rbp.fields.patient_name, undefined);
+eq('BP systolic still extracted', rbp.fields.bp_systolic, 160);
+eq('BP diastolic still extracted', rbp.fields.bp_diastolic, 100);
+
+console.log('— Regression: negated symptoms are not extracted —');
+const rneg = ruleExtract('कमला को बुखार नहीं है और खून नहीं आ रहा', villages);
+eq('negated symptoms ignored', rneg.fields.symptoms, undefined);
+const fneg = computeFlags({ ...rneg.fields, danger_signs: [] } as never, T);
+eq('negated bleeding not flagged', fneg.flagged, false);
+
+console.log('— Regression: stale high_bp cleared when measured BP is normal —');
+const fclr = computeFlags({ bp_systolic: 118, bp_diastolic: 76, danger_signs: ['high_bp'] }, T);
+eq('normal BP clears stale high_bp', fclr.flagged, false);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

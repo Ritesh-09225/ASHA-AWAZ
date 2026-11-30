@@ -1,9 +1,10 @@
 // ASHA Awaaz service worker — offline-first app shell.
-// Strategy: stale-while-revalidate for same-origin GETs (HTML + static assets);
-// API calls always go to network (sync handles offline via the IndexedDB queue).
+// Strategy: network-first for HTML navigation (avoiding stale chunk hashes across
+// deployments, falling back to cache offline), stale-while-revalidate for static
+// assets. API calls always go to network (sync handles offline via IndexedDB).
 
-const CACHE = 'asha-awaaz-v1';
-const PRECACHE = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+const CACHE = 'asha-awaaz-v2';
+const PRECACHE = ['/', '/supervisor', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -26,6 +27,23 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   // never cache API responses (fresh data + sync is handled client-side)
   if (url.pathname.startsWith('/api/')) return;
+
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      caches.open(CACHE).then(async (cache) => {
+        try {
+          const res = await fetch(req);
+          if (res && res.status === 200 && res.type === 'basic') {
+            cache.put(req, res.clone()).catch(() => undefined);
+          }
+          return res;
+        } catch {
+          return (await cache.match(req)) || (await cache.match('/'));
+        }
+      }),
+    );
+    return;
+  }
 
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
